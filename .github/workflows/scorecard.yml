@@ -1,6 +1,6 @@
 # .github/workflows/scorecard.yml
 #
-# {{PROJECT_NAME}} — OpenSSF Scorecard: supply-chain security posture.
+# OpenSSF Scorecard: supply-chain security posture.
 #
 # Scores the repo on branch protection, dependency pinning, token permissions,
 # dangerous workflow patterns, SAST coverage, and more. Results appear in the

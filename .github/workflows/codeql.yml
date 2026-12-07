@@ -1,6 +1,6 @@
 # .github/workflows/codeql.yml
 #
-# {{PROJECT_NAME}} — CodeQL SAST with automatic language detection.
+# CodeQL SAST with automatic language detection.
 #
 # Detects languages from manifest files (package.json, pyproject.toml /
 # requirements.txt, *.csproj, go.mod) and builds the analysis matrix

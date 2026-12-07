@@ -1,6 +1,6 @@
 # .github/workflows/release-gates.yml
 #
-# {{PROJECT_NAME}} — Release gates: SBOM, provenance, DAST, full SAST,
+# Release gates: SBOM, provenance, DAST, full SAST,
 # license scan, smoke test, and a consolidated gate summary.
 #
 # Runs on every push to main/master (and version tags for provenance),
@@ -97,11 +97,11 @@ jobs:
           if [ -f package.json ] && jq -e '.scripts.build' package.json > /dev/null; then
             npm ci && npm run build
             mkdir -p release-artifacts
-            tar -czf release-artifacts/{{PROJECT_NAME}}-${GITHUB_REF_NAME}.tar.gz dist/
+            tar -czf "release-artifacts/${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME}.tar.gz" dist/
           else
             echo "::warning::No build script found — add project-specific build steps here."
             mkdir -p release-artifacts
-            git archive --format=tar.gz -o "release-artifacts/{{PROJECT_NAME}}-${GITHUB_REF_NAME}.tar.gz" HEAD
+            git archive --format=tar.gz -o "release-artifacts/${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME}.tar.gz" HEAD
           fi
 
       - name: Attest build provenance
@@ -283,7 +283,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           {
-            echo "## {{PROJECT_NAME}} — release gates for \`${GITHUB_REF_NAME}\`"
+            echo "## ${GITHUB_REPOSITORY#*/} — release gates for \`${GITHUB_REF_NAME}\`"
             echo ""
             echo "| Gate | Result |"
             echo "|------|--------|"

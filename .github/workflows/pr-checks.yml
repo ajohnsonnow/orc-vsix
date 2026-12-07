@@ -1,6 +1,6 @@
 # .github/workflows/pr-checks.yml
 #
-# {{PROJECT_NAME}} — Universal PR quality + security gates.
+# Universal PR quality + security gates.
 #
 # Auto-detects the tech stack (Node.js / Python / .NET / Go) and runs only
 # the relevant jobs. Safe to propagate unchanged to any repo.
@@ -214,7 +214,10 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
+    # Keep at v2.5.0 or later. Earlier releases always export the full scan results as job
+    # outputs, and on a repository with large lockfiles the job then ends with "Maximum
+    # object size exceeded" whatever the scan found.
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
     with:
       scan-args: |-
         --recursive
@@ -252,8 +255,11 @@ jobs:
 
       - name: zizmor (workflow security audit)
         if: needs.detect.outputs.workflows == 'true'
+        # Pinned: an unpinned install picks up audits added in later releases and fails
+        # the gate with no change to the workflows. 1.30.1 and 1.33.1 report
+        # self-repository on the two calls to ./.github/workflows/codeql.yml.
         run: |
-          pipx install zizmor
+          pipx install zizmor==1.29.0
           zizmor --format plain .github/workflows/
 
   # ------------------------------------------------------- lint-and-quality --
