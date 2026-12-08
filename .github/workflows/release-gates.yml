@@ -1,22 +1,38 @@
 # .github/workflows/release-gates.yml
 #
-# {{PROJECT_NAME}} — Release gates: SBOM, provenance, DAST, full SAST,
+# Release gates: SBOM, provenance, DAST, full SAST,
 # license scan, smoke test, and a consolidated gate summary.
 #
 # Runs on every push to main/master (and version tags for provenance),
 # plus manual dispatch.
 #
+# NOT A DEPLOY GATE under a commit-triggered deploy (e.g. Render
+# autoDeployTrigger: commit): the host deploys the same push this workflow
+# runs on, in parallel, so a failure here cannot block that deploy; it only
+# reports afterwards. To gate production, require the PR checks in a ruleset
+# on the default branch and have the host wait for checks (Render
+# autoDeployTrigger: checksPass) or deploy from a workflow_run on CI success.
+# Under checksPass every check on the main commit gates the deploy: these jobs
+# count, so a failing CodeQL, Semgrep or license job blocks it, while
+# pr-checks.yml runs only on pull_request and never reports on that commit.
+# Make sure a workflow that runs your tests also runs on push to main, and
+# list the check runs on recent main commits before switching. See
+# production-verification-best-practices.md in best-practices-toolkit.
+#
 # Repository variables used (Settings → Secrets and variables → Variables):
 #   STAGING_URL — base URL of the staging deployment (enables DAST + headers)
 #
-# PINNING: run `pinact run` to pin @vN tags to SHAs before production use.
+# PINNING: every action reference is pinned to a full commit SHA; the trailing
+# comment is the ref it was resolved from. Container images are pinned by
+# digest. Refresh with Renovate or Dependabot (both update the SHA and the
+# comment together), or `pinact run --update`.
 
 name: Release Gates
 
 on:
   push:
     branches: [main, master]
-    tags: ['v*']
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -27,22 +43,24 @@ concurrency:
   cancel-in-progress: false # never cancel a release pipeline mid-flight
 
 env:
-  NODE_VERSION: '22' # CUSTOMIZE
+  NODE_VERSION: "22" # CUSTOMIZE
 
 jobs:
   # --------------------------------------------------------------------- sbom --
   sbom:
     name: Generate SBOM (CycloneDX + SPDX)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: write # attach SBOM to releases on tag pushes
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Generate CycloneDX SBOM
-        uses: anchore/sbom-action@v0 # pinact
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           format: cyclonedx-json
           output-file: sbom.cyclonedx.json
@@ -50,7 +68,7 @@ jobs:
           upload-release-assets: true # attaches to release when triggered by a tag
 
       - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@v0 # pinact
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           format: spdx-json
           output-file: sbom.spdx.json
@@ -61,15 +79,17 @@ jobs:
   provenance:
     name: SLSA build provenance
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
-      id-token: write     # OIDC token for Sigstore signing
+      id-token: write # OIDC token for Sigstore signing
       attestations: write # store the attestation
       contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Build release artifacts
         # CUSTOMIZE: replace with the project's real build + package steps
@@ -77,22 +97,24 @@ jobs:
           if [ -f package.json ] && jq -e '.scripts.build' package.json > /dev/null; then
             npm ci && npm run build
             mkdir -p release-artifacts
-            tar -czf release-artifacts/{{PROJECT_NAME}}-${GITHUB_REF_NAME}.tar.gz dist/
+            tar -czf "release-artifacts/${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME}.tar.gz" dist/
           else
             echo "::warning::No build script found — add project-specific build steps here."
             mkdir -p release-artifacts
-            git archive --format=tar.gz -o "release-artifacts/{{PROJECT_NAME}}-${GITHUB_REF_NAME}.tar.gz" HEAD
+            git archive --format=tar.gz -o "release-artifacts/${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME}.tar.gz" HEAD
           fi
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2 # pinact
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: 'release-artifacts/*'
+          subject-path: "release-artifacts/*"
 
   # ------------------------------------------------------------- dast-baseline --
   dast-baseline:
     name: DAST baseline (OWASP ZAP, informational)
     if: vars.STAGING_URL != ''
+    # ZAP scans localhost from a host-network container, which on the
+    # self-hosted fleet is not the runner's namespace; stays GitHub-hosted.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     continue-on-error: true
@@ -100,10 +122,10 @@ jobs:
       TARGET_URL: ${{ vars.STAGING_URL }}
     steps:
       - name: ZAP baseline scan
-        uses: zaproxy/action-baseline@v0.12.0 # pinact
+        uses: zaproxy/action-baseline@66042c8e7e24680119199a017e5b0e8603bf4dae # v0.12.0
         with:
           target: ${{ env.TARGET_URL }}
-          allow_issue_writing: false       # report via artifact, not auto-issues
+          allow_issue_writing: false # report via artifact, not auto-issues
           artifact_name: zap-baseline-report
           # CUSTOMIZE: rules_file_name: .zap/rules.tsv  (to suppress known FPs)
 
@@ -111,13 +133,15 @@ jobs:
   security-headers:
     name: Security headers check (informational)
     if: vars.STAGING_URL != ''
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     continue-on-error: true
     steps:
       - name: Check response headers
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
         run: |
-          URL="${{ vars.STAGING_URL }}"
+          URL="$STAGING_URL"
           HEADERS=$(curl -sIL --max-time 30 "$URL")
           echo "$HEADERS"
           MISSING=""
@@ -142,13 +166,15 @@ jobs:
   # ----------------------------------------------------------------- full-sast --
   full-sast-semgrep:
     name: Full SAST (Semgrep, whole codebase)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 30
     container:
-      image: semgrep/semgrep # pinact: pin to image digest
+      image: semgrep/semgrep@sha256:67518c174185a2043fdbed16c70631b79209499b3671178e7194379b48295a0d # tag latest (1.185.0), resolved 2026-11-20
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Semgrep full scan (not diff-aware)
         run: >
@@ -170,55 +196,73 @@ jobs:
   # -------------------------------------------------------------- license-scan --
   license-scan:
     name: License scan (fail on copyleft in prod deps)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Trivy license scan
-        uses: aquasecurity/trivy-action@0.28.0 # pinact
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           scanners: license
           # Trivy classifies GPL/LGPL/AGPL as HIGH/CRITICAL ("restricted"/"forbidden")
           severity: HIGH,CRITICAL
-          exit-code: '1'
+          exit-code: "1"
           # CUSTOMIZE: add trivy.yaml with license.ignored for approved exceptions
 
   # ---------------------------------------------------------------- smoke-test --
   smoke-test:
     name: Smoke test
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
+    outputs:
+      configured: ${{ steps.smoke.outputs.configured }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         if: hashFiles('package.json') != ''
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4 # zizmor: ignore[cache-poisoning]
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
+          # No `cache:` on purpose: this workflow runs on tag pushes and publishes
+          # artifacts, so a restored package cache must not reach it. setup-node v4
+          # caches only when `cache:` is set and has no `package-manager-cache`
+          # input (added in v5), so zizmor's finding is a false positive here.
+          # When bumping to v5 or later, add `package-manager-cache: false` and
+          # drop the ignore comment.
 
       - name: Run smoke test if one exists
+        id: smoke
         # CUSTOMIZE: standardize on scripts/smoke-test.sh or "test:smoke" npm script
+        # Without one this job still succeeds (so propagated repos stay green),
+        # but it warns and says so in the summary: a job that cannot fail is not a gate.
         run: |
           if [ -x scripts/smoke-test.sh ] || [ -f scripts/smoke-test.sh ]; then
             bash scripts/smoke-test.sh
+            echo "configured=true" >> "$GITHUB_OUTPUT"
           elif [ -f package.json ] && jq -e '.scripts["test:smoke"]' package.json > /dev/null; then
             npm ci
             npm run test:smoke
+            echo "configured=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No smoke test found (scripts/smoke-test.sh or npm test:smoke) — skipping."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=No smoke test::No smoke test configured (scripts/smoke-test.sh or npm test:smoke); this job is not a deploy gate."
+            echo "**Smoke test:** no smoke test configured; this job is not a deploy gate." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # --------------------------------------------------------- post-deploy-notify --
   post-deploy-notify:
     name: Release gate summary
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     if: always()
     needs:
@@ -239,11 +283,11 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           {
-            echo "## {{PROJECT_NAME}} — release gates for \`${GITHUB_REF_NAME}\`"
+            echo "## ${GITHUB_REPOSITORY#*/} — release gates for \`${GITHUB_REF_NAME}\`"
             echo ""
             echo "| Gate | Result |"
             echo "|------|--------|"
-            echo "$NEEDS" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
+            echo "$NEEDS" | jq -r 'to_entries[] | "| \(.key) | \(.value.result)\(if .value.outputs.configured == "false" then " (not configured, not a gate)" else "" end) |"'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record GitHub deployment
