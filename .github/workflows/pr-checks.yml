@@ -301,7 +301,10 @@ jobs:
 
       - name: Lockfile integrity (npm ci --dry-run)
         if: needs.detect.outputs.has_node == 'true'
-        run: npm ci --dry-run
+        # No lifecycle scripts: a dry run installs nothing, so a "prepare" script that
+        # calls an installed tool (husky) would fail here for a reason that has nothing
+        # to do with the lockfile.
+        run: npm ci --dry-run --ignore-scripts
 
       - name: actionlint (workflow syntax + shellcheck)
         if: needs.detect.outputs.workflows == 'true'
