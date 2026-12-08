@@ -152,8 +152,8 @@ jobs:
         run: |
           api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
           body="$RUNNER_TEMP/settings-probe.json"
-          # Each answer is judged on its own body. curl opens the file only when a body
-          # byte arrives, so it is emptied first.
+          # Each answer is judged on its own body. curl leaves the file as it was when an
+          # answer is cut off before its body starts, so the file is emptied first.
           probe() {
             : > "$body"
             curl -sS -o "$body" -w '%{http_code}' \
