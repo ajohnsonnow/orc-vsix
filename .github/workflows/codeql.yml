@@ -1,6 +1,6 @@
 # .github/workflows/codeql.yml
 #
-# {{PROJECT_NAME}} — CodeQL SAST with automatic language detection.
+# CodeQL SAST with automatic language detection.
 #
 # Detects languages from manifest files (package.json, pyproject.toml /
 # requirements.txt, *.csproj, go.mod) and builds the analysis matrix
@@ -10,36 +10,45 @@
 # release-gates.yml, and also runs standalone on push/schedule so new CVE
 # queries re-scan existing code weekly.
 #
-# PINNING: run `pinact run` to pin @vN tags to SHAs before production use.
+# PINNING: every action reference is pinned to a full commit SHA; the trailing
+# comment is the ref it was resolved from. Refresh with Renovate or Dependabot
+# (both update the SHA and the comment together), or `pinact run --update`.
 
 name: CodeQL Analysis
 
 on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master, develop]
+  # Deliberately no push/pull_request triggers. pr-checks.yml (on PRs) and
+  # release-gates.yml (on main) both reach this workflow through workflow_call,
+  # so a direct trigger here analyses every commit twice and bills it twice.
+  # CodeQL is one of the most expensive jobs in the pipeline; paying for it
+  # twice per commit across every propagated repo is the single largest
+  # avoidable cost in this template.
   schedule:
-    - cron: '0 6 * * 1' # Mondays 06:00 UTC — catches newly published queries/CVEs
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC — catches newly published queries/CVEs
   workflow_call: # allows pr-checks.yml / release-gates.yml to invoke this
+  workflow_dispatch:
 
 permissions:
-  actions: read
   contents: read
-  security-events: write # upload SARIF to the GitHub Security tab
 
 jobs:
   # ---------------------------------------------------------- detect-languages --
   detect-languages:
     name: Detect CodeQL languages
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
+    permissions:
+      contents: read
+      security-events: read # the settings probe asks whether code scanning is on
     outputs:
       matrix: ${{ steps.detect.outputs.matrix }}
       any: ${{ steps.detect.outputs.any }}
+      code_scanning: ${{ steps.settings.outputs.code_scanning }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Build language matrix from manifest files
         id: detect
@@ -71,13 +80,50 @@ jobs:
           echo "matrix=$langs" >> "$GITHUB_OUTPUT"
           echo "any=$(echo "$langs" | jq 'length > 0')" >> "$GITHUB_OUTPUT"
 
+      # CodeQL needs code scanning, which a private repository does not have by
+      # default. Without it the analysis fails at its upload, and the action's README
+      # names two uses: open source projects, and private repositories of an
+      # organization with GitHub Advanced Security. The host answers 403 in its own
+      # words while code scanning is off, and only that answer is read as "off". Any
+      # other answer leaves the analysis on, so a token that may not ask cannot switch
+      # it off.
+      - name: Probe repository security settings
+        id: settings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          body="$RUNNER_TEMP/settings-probe.json"
+          # The answer is judged on its own body. curl opens the file only when a body
+          # byte arrives, so it is emptied first.
+          probe() {
+            : > "$body"
+            curl -sS -o "$body" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$1"
+          }
+
+          code_scanning=true
+          if [ "$(probe "$api/code-scanning/analyses?per_page=1")" = 403 ] && grep -q '"message": *"Code scanning is not enabled' "$body"; then
+            code_scanning=false
+            echo "::warning title=Code scanning is off::CodeQL analysis is skipped: code scanning is not enabled for this repository."
+          fi
+
+          echo "code_scanning=$code_scanning" >> "$GITHUB_OUTPUT"
+
   # ------------------------------------------------------------------- analyze --
   analyze:
     name: Analyze (${{ matrix.language }})
     needs: detect-languages
-    if: needs.detect-languages.outputs.any == 'true'
-    runs-on: ubuntu-latest
+    # Runs unless the probe said "false": an answer that goes missing must not skip the analysis.
+    if: needs.detect-languages.outputs.any == 'true' && needs.detect-languages.outputs.code_scanning != 'false'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 45 # compiled-language autobuilds can be slow
+    permissions:
+      actions: read
+      contents: read
+      security-events: write # upload SARIF to the GitHub Security tab
 
     strategy:
       fail-fast: false
@@ -87,9 +133,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3 # pinact: pin to release SHA
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -115,7 +163,7 @@ jobs:
       #     run: dotnet build --configuration Release
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3 # pinact: pin to release SHA
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:${{ matrix.language }}
           # Results land in GitHub Security → Code scanning.

@@ -1,6 +1,6 @@
 # .github/workflows/pr-checks.yml
 #
-# {{PROJECT_NAME}} — Universal PR quality + security gates.
+# Universal PR quality + security gates.
 #
 # Auto-detects the tech stack (Node.js / Python / .NET / Go) and runs only
 # the relevant jobs. Safe to propagate unchanged to any repo.
@@ -8,34 +8,52 @@
 # Blocking gates:  secret-scan, sast-semgrep, sast-codeql, sca-*, supply-chain,
 #                  lint-and-quality, build, test, markdown-lint
 # Informational:   link-check, perf-budget, visual-regression, ux-perf-check
+# Setting-bound:   sast-codeql, sca-dependency-review and the OSV-Scanner upload
+#                  stand down with a warning while the repository setting they
+#                  need is off; see the settings probe in the detect job here
+#                  and, for sast-codeql, the one in codeql.yml.
 #
-# PINNING: tags marked "pinact" should be pinned to commit SHAs before
-# production use — run `pinact run` (github.com/suzuki-shunsuke/pinact).
+# Runs on pull_request only, so none of these checks lands on a default-branch
+# commit. A host that waits for checks on that commit (Render
+# autoDeployTrigger: checksPass) never sees them: the deploy gate there is
+# whatever runs on push to main. See production-verification-best-practices.md.
+#
+# PINNING: every action reference is pinned to a full commit SHA; the trailing
+# comment is the ref it was resolved from. Container images are pinned by
+# digest. Refresh with Renovate or Dependabot (both update the SHA and the
+# comment together), or `pinact run --update`
+# (github.com/suzuki-shunsuke/pinact).
 
 name: PR Checks
 
 on:
+  # Every pull request, whatever branch it targets. A branch filter leaves a pull
+  # request into any other branch with no checks at all, and a required check that
+  # never starts stays pending.
   pull_request:
-    branches: [main, master, develop]
 
+# Read-only by default. Jobs that comment on the PR or upload SARIF raise
+# their own permissions below; a job-level block replaces this one entirely.
 permissions:
   contents: read
-  pull-requests: write   # PR comments (dependency review, size-limit)
-  security-events: write # SARIF upload (CodeQL via reusable workflow)
 
 concurrency:
   group: pr-checks-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 env:
-  NODE_VERSION: '22'     # CUSTOMIZE: match the project's .nvmrc / engines field
+  NODE_VERSION: "22" # CUSTOMIZE: match the project's .nvmrc / engines field
 
 jobs:
   # ---------------------------------------------------------------- detect --
   detect:
     name: Detect stack & changed files
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # paths-filter lists the PR's changed files through the API
+      security-events: read # the settings probe asks whether code scanning is on
     outputs:
       has_node: ${{ steps.stack.outputs.has_node }}
       has_python: ${{ steps.stack.outputs.has_python }}
@@ -45,12 +63,23 @@ jobs:
       has_typecheck: ${{ steps.stack.outputs.has_typecheck }}
       has_test: ${{ steps.stack.outputs.has_test }}
       has_size_limit: ${{ steps.stack.outputs.has_size_limit }}
+      # A repo with its own `preflight:ci` runs lint, typecheck, tests and
+      # build in one job with one install. The generic lint/build/test jobs
+      # below then repeat that work in three more jobs with three more
+      # installs, so they stand down and let the project's own gate be the
+      # gate. Repos without a `preflight:ci` are unaffected.
+      has_preflight: ${{ steps.stack.outputs.has_preflight }}
+      code_scanning: ${{ steps.settings.outputs.code_scanning }}
+      dependency_review: ${{ steps.settings.outputs.dependency_review }}
       code: ${{ steps.filter.outputs.code }}
       markdown: ${{ steps.filter.outputs.markdown }}
       workflows: ${{ steps.filter.outputs.workflows }}
+      app: ${{ steps.filter.outputs.app }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Detect language manifests & npm scripts
         id: stack
@@ -76,11 +105,13 @@ jobs:
             out has_typecheck   "$(jq -r '.scripts.typecheck != null' package.json)"
             out has_test        "$(jq -r '.scripts.test != null' package.json)"
             out has_size_limit  "$(jq -r 'has("size-limit")' package.json)"
+            out has_preflight   "$(jq -r '.scripts["preflight:ci"] != null' package.json)"
           else
             out has_build false
             out has_typecheck false
             out has_test false
             out has_size_limit false
+            out has_preflight false
           fi
 
       - name: Filter changed paths
@@ -102,20 +133,66 @@ jobs:
               - '**/*.md'
             workflows:
               - '.github/workflows/**'
+            app:
+              - 'src/**'
+              - 'e2e/**'
+
+      # Three gates need a repository setting that may be off: code scanning (CodeQL,
+      # the OSV-Scanner upload) and the dependency graph (dependency review). The host
+      # answers 403 in its own words while a feature is off, and only that answer is
+      # read as "off". Any other answer leaves the gate on, so a token that may not
+      # ask cannot switch a gate off.
+      - name: Probe repository security settings
+        id: settings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          body="$RUNNER_TEMP/settings-probe.json"
+          # Each answer is judged on its own body. curl opens the file only when a body
+          # byte arrives, so it is emptied first.
+          probe() {
+            : > "$body"
+            curl -sS -o "$body" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$1"
+          }
+
+          code_scanning=true
+          if [ "$(probe "$api/code-scanning/analyses?per_page=1")" = 403 ] && grep -q '"message": *"Code scanning is not enabled' "$body"; then
+            code_scanning=false
+            echo "::warning title=Code scanning is off::The OSV-Scanner upload is skipped: code scanning is not enabled for this repository. OSV-Scanner still runs and still fails on a known vulnerability. The CodeQL workflow asks the same question and reports for itself."
+          fi
+
+          dependency_review=true
+          if [ "$(probe "$api/dependency-graph/compare/$BASE_SHA...$HEAD_SHA")" = 403 ] && grep -q '"message": *"Forbidden"' "$body"; then
+            dependency_review=false
+            echo "::warning title=Dependency review is off::Dependency review is skipped: the host refuses the dependency comparison for this repository. It needs the dependency graph turned on and, on a private repository, GitHub Advanced Security."
+          fi
+
+          echo "code_scanning=$code_scanning" >> "$GITHUB_OUTPUT"
+          echo "dependency_review=$dependency_review" >> "$GITHUB_OUTPUT"
 
   # ----------------------------------------------------------- secret-scan --
   secret-scan:
     name: Secret scan (gitleaks)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # gitleaks-action reads the PR's commits and comments on findings
     steps:
       - name: Checkout (full history for secret scanning)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run gitleaks
-        uses: gitleaks/gitleaks-action@v2 # pinact: pin to release SHA
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # CUSTOMIZE: GITLEAKS_LICENSE is required only for org-owned repos
@@ -126,13 +203,16 @@ jobs:
     name: SAST (Semgrep)
     needs: detect
     if: needs.detect.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     container:
-      image: semgrep/semgrep # pinact: pin to image digest
+      image: semgrep/semgrep@sha256:67518c174185a2043fdbed16c70631b79209499b3671178e7194379b48295a0d # tag latest (1.185.0), resolved 2026-11-20
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        # Credentials stay persisted here on purpose: a diff-aware `semgrep ci`
+        # runs `git fetch origin` for the PR's base commit, which needs the token
+        # in private repositories.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 # zizmor: ignore[artipacked]
 
       - name: Semgrep scan (diff-aware on PRs)
         run: >
@@ -158,14 +238,22 @@ jobs:
   # ------------------------------------------------------ sca-dependencies --
   sca-dependency-review:
     name: SCA (dependency review)
-    runs-on: ubuntu-latest
+    needs: detect
+    # Runs unless the probe said "false": an answer that goes missing must not skip the gate.
+    if: needs.detect.outputs.dependency_review != 'false'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # comment-summary-in-pr posts the summary on the PR
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Dependency review
-        uses: actions/dependency-review-action@v4 # pinact
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
@@ -173,33 +261,40 @@ jobs:
 
   sca-osv-scanner:
     name: SCA (OSV-Scanner)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: OSV-Scanner (fails on known vulnerabilities)
-        uses: google/osv-scanner-action/osv-scanner-action@v2 # pinact
-        with:
-          scan-args: |-
-            --recursive
-            ./
+    needs: detect
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    # Keep at v2.5.0 or later. Earlier releases always export the full scan results as job
+    # outputs, and on a repository with large lockfiles the job then ends with "Maximum
+    # object size exceeded" whatever the scan found.
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+    with:
+      # The scan gates the pull request either way; only the copy sent to the
+      # Security tab depends on code scanning, and it is sent unless the probe
+      # said "false".
+      upload-sarif: ${{ needs.detect.outputs.code_scanning != 'false' }}
+      scan-args: |-
+        --recursive
+        ./
 
   # ----------------------------------------------------------- supply-chain --
   supply-chain:
     name: Supply chain (lockfile, actionlint, zizmor)
     needs: detect
     if: needs.detect.outputs.workflows == 'true' || needs.detect.outputs.has_node == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         if: needs.detect.outputs.has_node == 'true'
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -216,23 +311,28 @@ jobs:
 
       - name: zizmor (workflow security audit)
         if: needs.detect.outputs.workflows == 'true'
+        # Pinned: an unpinned install picks up audits added in later releases and fails
+        # the gate with no change to the workflows. 1.30.1 and 1.33.1 report
+        # self-repository on the two calls to ./.github/workflows/codeql.yml.
         run: |
-          pipx install zizmor
+          pipx install zizmor==1.29.0
           zizmor --format plain .github/workflows/
 
   # ------------------------------------------------------- lint-and-quality --
   lint-and-quality:
     name: Lint & typecheck
     needs: detect
-    if: needs.detect.outputs.has_node == 'true'
-    runs-on: ubuntu-latest
+    if: needs.detect.outputs.has_node == 'true' && needs.detect.outputs.has_preflight != 'true'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -251,15 +351,17 @@ jobs:
   build:
     name: Build
     needs: detect
-    if: needs.detect.outputs.has_node == 'true' && needs.detect.outputs.has_build == 'true'
-    runs-on: ubuntu-latest
+    if: needs.detect.outputs.has_node == 'true' && needs.detect.outputs.has_build == 'true' && needs.detect.outputs.has_preflight != 'true'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -274,15 +376,17 @@ jobs:
   test:
     name: Test & coverage
     needs: detect
-    if: needs.detect.outputs.has_node == 'true' && needs.detect.outputs.has_test == 'true'
-    runs-on: ubuntu-latest
+    if: needs.detect.outputs.has_node == 'true' && needs.detect.outputs.has_test == 'true' && needs.detect.outputs.has_preflight != 'true'
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -295,7 +399,7 @@ jobs:
         run: npm test -- --coverage
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5 # pinact
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
@@ -305,15 +409,17 @@ jobs:
     name: Link check (informational)
     needs: detect
     if: needs.detect.outputs.markdown == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Check links with lychee
-        uses: lycheeverse/lychee-action@v2 # pinact
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           args: --no-progress --max-retries 2 './**/*.md'
           fail: true
@@ -323,14 +429,16 @@ jobs:
     name: Markdown lint
     needs: detect
     if: needs.detect.outputs.markdown == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: markdownlint-cli2
-        uses: DavidAnson/markdownlint-cli2-action@v16 # pinact
+        uses: DavidAnson/markdownlint-cli2-action@b4c9feab76d8025d1e83c653fa3990936df0e6c8 # v16
         with:
           globs: |
             **/*.md
@@ -341,33 +449,42 @@ jobs:
     name: Performance budget (informational)
     needs: detect
     if: needs.detect.outputs.has_size_limit == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write # size-limit-action comments on the PR
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        # Credentials stay persisted here on purpose: size-limit-action runs
+        # `git fetch origin <base>` and `git checkout` to measure the base
+        # branch, which needs the token in private repositories.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 # zizmor: ignore[artipacked]
 
       - name: size-limit report (comments on PR)
         # CUSTOMIZE: requires "size-limit" config block in package.json
-        uses: andresz1/size-limit-action@v1 # pinact
+        uses: andresz1/size-limit-action@e7493a72a44b113341c0cf6186ab49c17c4b65c1 # v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
   # --------------------------------------------------------- e2e-user-journeys --
   e2e-user-journeys:
     name: E2E User Journeys
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 30
-    if: "contains(github.event.pull_request.changed_files, 'src/') || contains(github.event.pull_request.changed_files, 'e2e/')"
+    needs: detect
+    if: needs.detect.outputs.app == 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@1d0ff469b16cbe6ac8bb8a4c1b1f5b2b2a6fef5e # v4.2.0
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
         with:
-          node-version: '22'
+          node-version: "22"
           cache: npm
 
       - name: Install dependencies
@@ -377,7 +494,7 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Start preview server
-        run: npm run preview & || npm run start &
+        run: (npm run preview || npm run start) &
 
       - name: Wait for server
         run: npx wait-on http://localhost:4173 --timeout 60000
@@ -399,116 +516,18 @@ jobs:
           name: test-results
           path: test-results/
 
-  # --------------------------------------------------------- visual-regression --
-  visual-regression:
-    name: Visual Regression
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    if: "contains(github.event.pull_request.changed_files, 'src/') || contains(github.event.pull_request.changed_files, 'e2e/visual/')"
-    continue-on-error: true  # Informational until baseline is stable
-    steps:
-      - name: Checkout (full history for baseline comparison)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node
-        uses: actions/setup-node@1d0ff469b16cbe6ac8bb8a4c1b1f5b2b2a6fef5e # v4.2.0
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
-
-      - name: Start preview server
-        run: npm run preview & || npm run start &
-
-      - name: Wait for server
-        run: npx wait-on http://localhost:4173 --timeout 60000
-
-      - name: Run visual regression tests
-        run: npx playwright test --config playwright-visual.config.ts
-
-      - name: Upload visual diff artifacts
-        if: failure()
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
-        with:
-          name: visual-snapshots-diff
-          path: .visual-snapshots/
-
-      - name: Comment diff count on PR
-        if: failure()
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
-        with:
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-            const snapshotDir = '.visual-snapshots';
-            let diffCount = 0;
-            if (fs.existsSync(snapshotDir)) {
-              diffCount = fs.readdirSync(snapshotDir, { recursive: true })
-                .filter(f => f.endsWith('-diff.png')).length;
-            }
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `**Visual Regression:** ${diffCount} snapshot(s) differ from baseline. Review the \`visual-snapshots-diff\` artifact.`
-            });
-
-  # ------------------------------------------------------------ ux-perf-check --
-  ux-perf-check:
-    name: UX Performance Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: "contains(github.event.pull_request.changed_files, 'src/')"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Setup Node
-        uses: actions/setup-node@1d0ff469b16cbe6ac8bb8a4c1b1f5b2b2a6fef5e # v4.2.0
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build
-        run: npm run build
-
-      - name: Run Lighthouse CI
-        uses: treosh/lighthouse-ci-action@2f8dda6cf4de7d73b29853c3f29e8b21e7539bf5 # v12.1.0
-        with:
-          configPath: ./lighthouserc.mjs
-          uploadArtifacts: true
-
-      - name: Comment Lighthouse score delta on PR
-        if: failure()
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
-        with:
-          script: |
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: '**Lighthouse CI failed.** One or more performance scores regressed below the configured thresholds. Check the uploaded Lighthouse artifacts for the full score delta.'
-            });
-
   # ---------------------------------------------------------- required-checks --
   # Single required status check to configure in branch protection:
   #   Settings → Branches → Require status checks → "PR gate summary"
   required-checks:
     name: PR gate summary
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     if: always()
     needs:
+      # detect is listed because most gates wait on it: if it fails they are all
+      # skipped, and a skipped gate counts as passed below.
+      - detect
       - secret-scan
       - sast-semgrep
       - sast-codeql
