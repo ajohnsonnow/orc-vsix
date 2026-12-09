@@ -71,8 +71,8 @@ jobs:
       has_preflight: ${{ steps.stack.outputs.has_preflight }}
       # The end-to-end job starts the project's server and runs Playwright
       # against it. It stands down where the detection finds no Playwright
-      # (no config file, and no package.json or lock file that names it) or
-      # nothing that starts a server.
+      # (no config file, and no package.json of the project that names it)
+      # or nothing that starts a server.
       has_e2e: ${{ steps.stack.outputs.has_e2e }}
       code_scanning: ${{ steps.settings.outputs.code_scanning }}
       dependency_review: ${{ steps.settings.outputs.dependency_review }}
@@ -124,13 +124,14 @@ jobs:
             out has_size_limit  "$(jq -r 'has("size-limit")' package.json)"
             out has_preflight   "$(jq -r '.scripts["preflight:ci"] != null' package.json)"
             # Playwright runs without a config file, so its name counts too: the runner,
-            # the library that carries the runner, or a component-testing package. The
-            # name can sit in package.json, in the lock file when Playwright comes with
-            # another package, or in a workspace member's package.json, and the install
-            # at the root can provide it in each case.
+            # the library that carries the runner, or a component-testing package, in
+            # package.json or in a workspace member's package.json. The lock file is
+            # not read. It names Playwright where the install provides none (next lists
+            # @playwright/test as an optional peer), so Playwright that only comes
+            # with another package leaves the job off.
             named='"(playwright|@playwright/[^"]+)"'
             playwright=false
-            if compgen -G 'playwright.config.*' > /dev/null || grep -qsE "$named" package.json package-lock.json npm-shrinkwrap.json; then playwright=true; fi
+            if compgen -G 'playwright.config.*' > /dev/null || grep -qsE "$named" package.json; then playwright=true; fi
             if [ "$(jq -r 'has("workspaces")' package.json)" = true ] && grep -rqsE --include=package.json --exclude-dir=node_modules "$named" .; then
               playwright=true
             fi
