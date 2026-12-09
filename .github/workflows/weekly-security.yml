@@ -1,6 +1,6 @@
 # .github/workflows/weekly-security.yml
 #
-# {{PROJECT_NAME}} — Weekly security sweep.
+# Weekly security sweep.
 #
 # Catches what PR-time gates miss: new CVEs published against existing
 # dependencies, secrets buried in history, supply-chain posture drift,
@@ -8,7 +8,9 @@
 #
 # Schedule: Mondays 09:00 UTC. Manual: workflow_dispatch.
 #
-# PINNING: run `pinact run` to pin @vN tags to SHAs before production use.
+# PINNING: every action reference is pinned to a full commit SHA; the trailing
+# comment is the ref it was resolved from. Refresh with Renovate or Dependabot
+# (both update the SHA and the comment together), or `pinact run --update`.
 
 name: Weekly Security Sweep
 
@@ -23,24 +25,72 @@ permissions:
 env:
   NODE_VERSION: "22" # CUSTOMIZE
 
+concurrency:
+  group: weekly-security-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # ------------------------------------------------------------------ settings --
+  # The two uploads to the Security tab below need code scanning, which a private
+  # repository does not have by default. The host answers 403 in its own words while
+  # code scanning is off, and only that answer is read as "off": it switches the
+  # OSV-Scanner upload off and skips the Scorecard job. Any other answer leaves both
+  # on, so a token that may not ask cannot switch them off.
+  #
+  # The probe runs on a hosted runner, as the OSV-Scanner job that waits on it always
+  # does: a project's own runner being down must not hold that scan up.
+  settings:
+    name: Probe repository security settings
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      security-events: read # the probe asks whether code scanning is on
+    outputs:
+      code_scanning: ${{ steps.settings.outputs.code_scanning }}
+    steps:
+      - name: Probe repository security settings
+        id: settings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          body="$RUNNER_TEMP/settings-probe.json"
+          # The answer is judged on its own body. curl leaves the file as it was when an
+          # answer is cut off before its body starts, so the file is emptied first.
+          probe() {
+            : > "$body"
+            curl -sS -o "$body" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$1"
+          }
+
+          code_scanning=true
+          if [ "$(probe "$api/code-scanning/analyses?per_page=1")" = 403 ] && grep -q '"message": *"Code scanning is not enabled' "$body"; then
+            code_scanning=false
+            echo "::warning title=Code scanning is off::Code scanning is not enabled for this repository, so nothing is uploaded to the Security tab. OSV-Scanner still runs and still fails on a known vulnerability. The Scorecard job is skipped: it is here for that upload alone."
+          fi
+
+          echo "code_scanning=$code_scanning" >> "$GITHUB_OUTPUT"
+
   # ------------------------------------------------------ secrets-full-history --
   secrets-full-history:
     name: Full-history secret scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
       issues: write
     steps:
       - name: Checkout full history
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run gitleaks across entire history
         id: gitleaks
-        uses: gitleaks/gitleaks-action@v2 # pinact
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }} # CUSTOMIZE: orgs only
@@ -68,20 +118,26 @@ jobs:
   # ------------------------------------------------------------ dependency-cve --
   dependency-cve:
     name: Dependency CVE audit (all ecosystems)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
-      issues: write
+    outputs:
+      npm_audit: ${{ steps.npm_audit.outcome }}
+      pip_audit: ${{ steps.pip_audit.outcome }}
+      dotnet_audit: ${{ steps.dotnet_audit.outcome }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         if: hashFiles('package.json') != ''
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
 
       - name: npm audit
         id: npm_audit
@@ -105,7 +161,7 @@ jobs:
 
       - name: Setup .NET
         if: hashFiles('**/*.csproj') != ''
-        uses: actions/setup-dotnet@v4 # pinact
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x" # CUSTOMIZE
 
@@ -119,28 +175,51 @@ jobs:
           echo "$OUTPUT"
           if echo "$OUTPUT" | grep -qiE 'high|critical'; then exit 1; fi
 
-      - name: OSV-Scanner full scan
-        id: osv
-        continue-on-error: true
-        uses: google/osv-scanner-action/osv-scanner-action@v2.3.8 # pinact
-        with:
-          scan-args: |-
-            --recursive
-            ./
+  # -------------------------------------------------------------- osv-scanner --
+  osv-scanner-full:
+    name: OSV-Scanner full scan
+    needs: settings
+    # Runs whatever became of the probe: only its answer "false" switches the upload off.
+    if: ${{ !cancelled() }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+    with:
+      scan-args: |-
+        --recursive
+        ./
+      upload-sarif: ${{ needs.settings.outputs.code_scanning != 'false' }}
 
+  # ------------------------------------------------------- dependency-cve-issue --
+  dependency-cve-issue:
+    name: Open issue if HIGH/CRITICAL found
+    needs: [dependency-cve, osv-scanner-full]
+    if: always()
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
       - name: Open issue if HIGH/CRITICAL found
         if: >
-          steps.npm_audit.outcome == 'failure' ||
-          steps.pip_audit.outcome == 'failure' ||
-          steps.dotnet_audit.outcome == 'failure' ||
-          steps.osv.outcome == 'failure'
+          needs.dependency-cve.outputs.npm_audit == 'failure' ||
+          needs.dependency-cve.outputs.pip_audit == 'failure' ||
+          needs.dependency-cve.outputs.dotnet_audit == 'failure' ||
+          needs.osv-scanner-full.result == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
+          NPM_AUDIT: ${{ needs.dependency-cve.outputs.npm_audit }}
+          PIP_AUDIT: ${{ needs.dependency-cve.outputs.pip_audit }}
+          DOTNET_AUDIT: ${{ needs.dependency-cve.outputs.dotnet_audit }}
+          OSV_RESULT: ${{ needs.osv-scanner-full.result }}
         run: |
           TITLE="[security] Weekly CVE audit found HIGH/CRITICAL vulnerabilities"
-          EXISTING=$(gh issue list --state open --label "security" --search "in:title \"$TITLE\"" --json number --jq 'length')
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "security" --search "in:title \"$TITLE\"" --json number --jq 'length')
           if [ "$EXISTING" -eq 0 ]; then
-            gh issue create \
+            gh issue create --repo "$GITHUB_REPOSITORY" \
               --title "$TITLE" \
               --label "security" \
               --label "dependencies" \
@@ -148,10 +227,10 @@ jobs:
 
           | Scanner | Outcome |
           |---------|---------|
-          | npm audit | ${{ steps.npm_audit.outcome }} |
-          | pip-audit | ${{ steps.pip_audit.outcome }} |
-          | dotnet vulnerable | ${{ steps.dotnet_audit.outcome }} |
-          | osv-scanner | ${{ steps.osv.outcome }} |
+          | npm audit | ${NPM_AUDIT} |
+          | pip-audit | ${PIP_AUDIT} |
+          | dotnet vulnerable | ${DOTNET_AUDIT} |
+          | osv-scanner | ${OSV_RESULT} |
 
           Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           else
@@ -160,49 +239,60 @@ jobs:
 
   # --------------------------------------------------------- openssf-scorecard --
   # Note: scorecard.yml is the canonical Scorecard workflow (Sunday schedule,
-  # publishes results). This job is a lightweight SARIF refresh for the
-  # Security tab as part of the Monday sweep.
+  # publishes results, keeps an artifact). This job is a lightweight SARIF
+  # refresh for the Security tab as part of the Monday sweep.
   openssf-scorecard:
     name: OpenSSF Scorecard
-    runs-on: ubuntu-latest
+    needs: settings
+    # The job is there for the upload alone, so the probe's answer "false" skips all
+    # of it. Any other outcome of the probe, a failed one included, runs it.
+    if: ${{ !cancelled() && needs.settings.outputs.code_scanning != 'false' }}
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
       security-events: write
-      id-token: write
       actions: read
+      # The action's README recommends these three for a private repository, where
+      # some of its queries can fail without them.
+      issues: read
+      pull-requests: read
+      checks: read
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Run Scorecard
-        uses: ossf/scorecard-action@62b2cac7ed8198b15735ed49ab1e5cf35480ba46 # v2.4.0
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: scorecard.sarif
           results_format: sarif
           publish_results: false
 
       - name: Upload SARIF to Security tab
-        uses: github/codeql-action/upload-sarif@v3 # pinact
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: scorecard.sarif
 
   # -------------------------------------------------------- dep-updates-triage --
   dep-updates-triage:
     name: Outdated deps + CISA KEV triage
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         if: hashFiles('package.json') != ''
-        uses: actions/setup-node@v4 # pinact
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
 
       - name: List outdated dependencies
         if: hashFiles('package.json') != ''
@@ -236,12 +326,14 @@ jobs:
   # ------------------------------------------------------------------ mcp-scan --
   mcp-scan:
     name: MCP server config scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     continue-on-error: true # informational — MCP tooling is still maturing
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Scan MCP configurations
         run: |
