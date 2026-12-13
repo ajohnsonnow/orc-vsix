@@ -18,7 +18,8 @@
       "matchUpdateTypes": ["patch", "minor"],
       "matchDepTypes": ["devDependencies"],
       "automerge": true,
-      "automergeType": "pr"
+      "automergeType": "pr",
+      "minimumReleaseAge": "7 days"
     },
     {
       "matchUpdateTypes": ["major"],
@@ -33,19 +34,23 @@
     },
     {
       "matchPackagePatterns": ["^eslint"],
-      "groupName": "ESLint packages"
+      "groupName": "ESLint packages",
+      "minimumReleaseAge": "7 days"
     },
     {
       "matchPackagePatterns": ["^@typescript-eslint"],
-      "groupName": "TypeScript ESLint"
+      "groupName": "TypeScript ESLint",
+      "minimumReleaseAge": "7 days"
     },
     {
       "matchPackagePatterns": ["^vitest|^@vitest"],
-      "groupName": "Vitest packages"
+      "groupName": "Vitest packages",
+      "minimumReleaseAge": "7 days"
     },
     {
       "matchPackagePatterns": ["^playwright|^@playwright"],
-      "groupName": "Playwright packages"
+      "groupName": "Playwright packages",
+      "minimumReleaseAge": "7 days"
     }
   ],
   "ignorePaths": ["**/node_modules/**", "**/vendor/**"],
