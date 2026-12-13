@@ -7,7 +7,9 @@
 #
 # Blocking gates:  secret-scan, sast-semgrep, sast-codeql, sca-*, supply-chain,
 #                  lint-and-quality, build, test, markdown-lint
-# Informational:   link-check, perf-budget, visual-regression, ux-perf-check
+# Informational:   link-check, perf-budget. Each passes as a check and reports
+#                  a failure of its one working step as a warning, so a merge
+#                  rule that reads every check does not stop on them.
 # Setting-bound:   sast-codeql, sca-dependency-review and the OSV-Scanner upload
 #                  stand down with a warning while the repository setting they
 #                  need is off; see the settings probe in the detect job here
@@ -71,8 +73,8 @@ jobs:
       has_preflight: ${{ steps.stack.outputs.has_preflight }}
       # The end-to-end job starts the project's server and runs Playwright
       # against it. It stands down where the detection finds no Playwright
-      # (no config file, and no package.json of the project that names it)
-      # or nothing that starts a server.
+      # (no package.json of the project names it as a dependency) or nothing
+      # that starts a server.
       has_e2e: ${{ steps.stack.outputs.has_e2e }}
       code_scanning: ${{ steps.settings.outputs.code_scanning }}
       dependency_review: ${{ steps.settings.outputs.dependency_review }}
@@ -113,9 +115,11 @@ jobs:
               exit 1
             fi
             # For the same reason the checks stop here on a package.json that jq does
-            # not read as one JSON object, or whose scripts are not one.
-            if ! jq -se 'length == 1 and (.[0] | type == "object" and (.scripts | type == "object" or type == "null"))' package.json > /dev/null; then
-              echo "::error file=package.json::jq does not read package.json as a single JSON object whose scripts, if it has any, are an object, so the checks cannot tell what this project holds."
+            # not read as one JSON object, or whose scripts or dependency lists are
+            # not objects. A workspace member's package.json is held to the same below.
+            readable='length == 1 and (.[0] | type == "object" and ([.scripts, .dependencies, .devDependencies, .optionalDependencies, .peerDependencies] | all(type == "object" or type == "null")))'
+            if ! jq -se "$readable" package.json > /dev/null; then
+              echo "::error file=package.json::jq does not read package.json as a single JSON object whose scripts and dependency lists, if it has any, are objects, so the checks cannot tell what this project holds."
               exit 1
             fi
             out has_build       "$(jq -r '.scripts.build != null' package.json)"
@@ -123,17 +127,63 @@ jobs:
             out has_test        "$(jq -r '.scripts.test != null' package.json)"
             out has_size_limit  "$(jq -r 'has("size-limit")' package.json)"
             out has_preflight   "$(jq -r '.scripts["preflight:ci"] != null' package.json)"
-            # Playwright runs without a config file, so its name counts too: the runner,
-            # the library that carries the runner, or a component-testing package, in
-            # package.json or in a workspace member's package.json. The lock file is
-            # not read. It names Playwright where the install provides none (next lists
-            # @playwright/test as an optional peer), so Playwright that only comes
-            # with another package leaves the job off.
-            named='"(playwright|@playwright/[^"]+)"'
-            playwright=false
-            if compgen -G 'playwright.config.*' > /dev/null || grep -qsE "$named" package.json; then playwright=true; fi
-            if [ "$(jq -r 'has("workspaces")' package.json)" = true ] && grep -rqsE --include=package.json --exclude-dir=node_modules "$named" .; then
-              playwright=true
+            # Playwright counts where package.json, or a workspace member's package.json,
+            # names the runner (@playwright/test) or the library that carries the runner
+            # (playwright) in one of its four dependency lists. No other package of that
+            # scope counts, not even one whose install brings the library: the MCP
+            # server is a tool for an agent, a component-testing package is there for
+            # component tests, and a browser package brings no runner. None of them
+            # says that the project has end-to-end tests for this job to run. Nor does
+            # a configuration file count, because the pipeline copies its own to every
+            # Node.js project that has none. That copy imports @playwright/test, so a
+            # project that names the library alone needs a configuration of its own.
+            # Nor does the lock file count: it names Playwright where the install
+            # provides none (next lists @playwright/test as an optional peer). So
+            # Playwright that only comes with another package leaves the job off until
+            # a package.json names it.
+            names_playwright='[.dependencies, .devDependencies, .optionalDependencies, .peerDependencies] | map(objects | keys[]) | any(. == "playwright" or . == "@playwright/test")'
+            playwright="$(jq -r "$names_playwright" package.json)"
+            if [ "$playwright" != true ]; then
+              # The members are the folders the "workspaces" patterns match (one level
+              # for "*", any depth for "**", each choice of a brace list), less the
+              # folders a pattern with a leading "!" matches, and never an installed
+              # package. npm lets a later pattern bring back what a "!" pattern took
+              # out; here it stays out. Nor is a pattern with an extglob, with a "."
+              # or an empty segment inside it, or with a brace list of one read as
+              # npm reads it.
+              #
+              # The list is taken before it is read, so that a jq that fails stops the
+              # step: the status of a command that feeds a loop is not looked at, and
+              # an empty list reads as a workspace with no member.
+              if ! patterns="$(jq -r '
+                def braces: if test("\\{[^{}]*\\}") then capture("^(?<a>.*?)\\{(?<m>[^{}]*)\\}(?<z>.*)") | .a + (.m | split(",")[]) + .z | braces else . end;
+                def folder: sub("^\\.?/+"; "") | sub("/+$"; "");
+                (.workspaces | if type == "object" then .packages else . end | arrays // [])[] | strings | braces
+                | if startswith("!") then "-" + (.[1:] | folder) else "+" + folder end' package.json)"; then
+                echo "::error file=package.json::jq could not list the workspace patterns of package.json, so the checks cannot tell which folders are members of this project."
+                exit 1
+              fi
+              shopt -s globstar
+              members=()
+              left_out=()
+              while IFS= read -r pattern; do
+                pattern="${pattern%$'\r'}" # a jq built for Windows ends its lines with one
+                if [ -z "$pattern" ]; then continue; fi
+                while IFS= read -r file; do
+                  case "$file" in */node_modules/*) continue ;; esac
+                  if [ "${pattern:0:1}" = - ]; then left_out+=("$file"); else members+=("$file"); fi
+                done < <(compgen -G "./${pattern:1}/package.json")
+              done <<< "$patterns"
+              for member in "${members[@]}"; do
+                for file in "${left_out[@]}"; do
+                  if [ "$member" = "$file" ]; then continue 2; fi
+                done
+                if ! jq -se "$readable" "$member" > /dev/null; then
+                  echo "::error file=${member#./}::jq does not read ${member#./}, a workspace member's package.json, as a single JSON object whose scripts and dependency lists, if it has any, are objects, so the checks cannot tell what this project holds."
+                  exit 1
+                fi
+                if [ "$(jq -r "$names_playwright" "$member")" = true ]; then playwright=true; fi
+              done
             fi
             # With no start script, `npm run start` runs `node server.js`.
             server="$(jq -r '.scripts.preview != null or .scripts.start != null' package.json)"
@@ -452,18 +502,27 @@ jobs:
     if: needs.detect.outputs.markdown == 'true'
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # continue-on-error sits on this step and not on the job: with it on the job,
+      # the job's check still showed as failed on the pull request.
       - name: Check links with lychee
+        id: lychee
+        continue-on-error: true
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
-          args: --no-progress --max-retries 2 './**/*.md'
+          # Loopback addresses are left out: a README that points at the project's
+          # own development server holds no dead link, and no runner can ask it.
+          args: --no-progress --max-retries 2 --exclude-loopback './**/*.md'
           fail: true
+
+      - name: Report a failed link check as a warning
+        if: steps.lychee.outcome == 'failure'
+        run: echo "::warning title=Link check (informational)::The link check failed. The step before this one lists the links that did not answer. This check is informational and does not block the pull request."
 
   # ------------------------------------------------------------ markdown-lint --
   markdown-lint:
@@ -492,7 +551,6 @@ jobs:
     if: needs.detect.outputs.has_size_limit == 'true'
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
-    continue-on-error: true
     permissions:
       contents: read
       pull-requests: write # size-limit-action comments on the PR
@@ -503,11 +561,18 @@ jobs:
         # branch, which needs the token in private repositories.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked]
 
+      # continue-on-error sits on this step and not on the job, as in link-check.
       - name: size-limit report (comments on PR)
         # CUSTOMIZE: requires "size-limit" config block in package.json
+        id: size-limit
+        continue-on-error: true
         uses: andresz1/size-limit-action@e7493a72a44b113341c0cf6186ab49c17c4b65c1 # v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report a failed size-limit step as a warning
+        if: steps.size-limit.outcome == 'failure'
+        run: echo "::warning title=Performance budget (informational)::The size-limit step failed. A budget was exceeded, or the report could not be made; the step before this one says which. This check is informational and does not block the pull request."
 
   # --------------------------------------------------------- e2e-user-journeys --
   e2e-user-journeys:
@@ -516,6 +581,15 @@ jobs:
     timeout-minutes: 30
     needs: detect
     if: needs.detect.outputs.app == 'true' && needs.detect.outputs.has_e2e == 'true'
+    env:
+      # The one place that names the server's address. The server is told the port
+      # (next start and most Node servers read PORT; vite preview serves on 4173
+      # unless its script says otherwise), the wait asks the address, and Playwright
+      # reads BASE_URL for its baseURL in the pipeline's playwright.config.ts.
+      # CUSTOMIZE: set the repository variable E2E_PORT where the project serves on
+      # another port.
+      PORT: ${{ vars.E2E_PORT || '4173' }}
+      BASE_URL: http://localhost:${{ vars.E2E_PORT || '4173' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -525,20 +599,29 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
+      # No browser is named, so Playwright installs its whole default set: the tests
+      # run on each browser the project's Playwright configuration names, and the
+      # pipeline's own names four projects.
       - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps
+
+      # preview and start serve what a build made, and this job starts from a clean
+      # checkout.
+      - name: Build
+        if: needs.detect.outputs.has_build == 'true'
+        run: npm run build
 
       - name: Start preview server
         run: (npm run preview || npm run start) &
 
       - name: Wait for server
-        run: npx wait-on http://localhost:4173 --timeout 60000
+        run: npx wait-on "$BASE_URL" --timeout 60000
 
       - name: Run E2E tests
         run: npx playwright test --reporter=html,json
