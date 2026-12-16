@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "generatedBy": "scripts/emit-skill-manifests.mjs",
+  "source": "skills/",
+  "skills": [
+    {
+      "id": "orc-agent",
+      "name": "orc-agent",
+      "description": "Cost-aware autonomous coding loop for VS Code. Plans, edits files, and runs terminal commands to complete a described task, routing each step to the cheapest capable model (Anthropic, OpenAI, Gemini, DeepSeek, or local) and escalating only when quality or a tool failure demands it.",
+      "source": "skills/orc-agent/SKILL.md"
+    }
+  ]
+}
