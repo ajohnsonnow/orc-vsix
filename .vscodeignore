@@ -4,7 +4,6 @@
 src/**
 
 # ── Config & Tooling (dev-only) ───────────────────────────────────────────────
-.eslintrc.js
 .aiignore
 .editorconfig
 tsconfig.json
