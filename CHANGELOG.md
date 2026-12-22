@@ -15,7 +15,8 @@ All notable changes to ORC — Cognitive Prompt Router are documented here.
 
 ## [0.1.0] — 2026-06-15
 
-### Added
+### Added in 0.1.0
+
 - **God Mode pipeline**: cognitive load scoring → model routing → approval UI → caching → streaming → self-correction cascade
 - **5-tier model routing**: Haiku 4.5 → Sonnet 4.6 → Opus 4.8 → Fable 5, selected by prompt complexity score (1–10)
 - **Claude Code integration**: writes recommended model + thinking budget to `~/.claude/settings.json`
@@ -35,6 +36,7 @@ All notable changes to ORC — Cognitive Prompt Router are documented here.
 - **Heuristic fallback mode**: all analysis and routing works without an API key
 
 ### Security
+
 - 75-finding adversarial red-team audit applied before initial release
 - Prompt injection mitigated at all 4 LLM call sites
 - `capabilities.untrustedWorkspaces` restricts settings path in untrusted workspaces

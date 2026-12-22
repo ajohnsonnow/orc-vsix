@@ -11,10 +11,12 @@
 **Do not open a public GitHub issue for security vulnerabilities.**
 
 Report security issues privately via one of:
+
 - GitHub private vulnerability reporting (preferred)
 - Email to the repository maintainer
 
 Include:
+
 - Description of the vulnerability
 - Steps to reproduce
 - Potential impact assessment
